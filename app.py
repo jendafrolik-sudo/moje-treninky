@@ -33,6 +33,20 @@ GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "")
 AUTH = ("API_KEY", API_KEY)
 
 
+def to_py_number(val, ndigits=None):
+    if val is None:
+        return None
+    num = pd.to_numeric(val, errors="coerce")
+    if pd.isna(num):
+        return None
+    f = float(num)
+    if ndigits is not None:
+        return round(f, ndigits)
+    if f.is_integer():
+        return int(f)
+    return f
+
+
 @st.cache_data(ttl=900)
 def load_activities(days=60):
     url = f"https://intervals.icu/api/v1/athlete/{ATHLETE_ID}/activities"
@@ -96,13 +110,13 @@ def call_gemini_review(activity_summary: dict, peaks: dict, wellness_latest: dic
     prompt = f"""Jsi zkušený cyklistický trenér. Zhodnoť následující jízdu v češtině (stručně, věcně, bez zbytečné omáčky) a navrhni jeden konkrétní další trénink.
 
 Data jízdy:
-{json.dumps(activity_summary, ensure_ascii=False)}
+{json.dumps(activity_summary, ensure_ascii=False, default=str)}
 
 Nejlepší průměrné výkony (W):
-{json.dumps(peaks, ensure_ascii=False)}
+{json.dumps(peaks, ensure_ascii=False, default=str)}
 
 Aktuální forma (wellness):
-{json.dumps(wellness_latest, ensure_ascii=False)}
+{json.dumps(wellness_latest, ensure_ascii=False, default=str)}
 
 Odpověz PŘESNĚ jako validní JSON objekt bez markdownu v tomto tvaru:
 {{
@@ -163,9 +177,9 @@ else:
 summary_act = rides_with_power.iloc[0] if not rides_with_power.empty else activities.iloc[0]
 
 c1, c2, c3 = st.columns(3)
-c1.metric("Poslední TSS", f"{pd.to_numeric(summary_act.get('icu_training_load'), errors='coerce') or 0:.0f}")
-c2.metric("Průměr W", f"{pd.to_numeric(summary_act.get('average_watts'), errors='coerce') or 0:.0f} W")
-c3.metric("Průměr TF", f"{pd.to_numeric(summary_act.get('average_heartrate'), errors='coerce') or 0:.0f} bpm")
+c1.metric("Poslední TSS", f"{to_py_number(summary_act.get('icu_training_load')) or 0:.0f}")
+c2.metric("Průměr W", f"{to_py_number(summary_act.get('average_watts')) or 0:.0f} W")
+c3.metric("Průměr TF", f"{to_py_number(summary_act.get('average_heartrate')) or 0:.0f} bpm")
 
 if not wellness.empty:
     pmc_cols = [c for c in ["ctl", "atl"] if c in wellness.columns]
@@ -278,7 +292,7 @@ if time_s:
         for label, sec in intervals.items():
             val = best_rolling_mean(watts.ffill().fillna(0), sec)
             if val is not None:
-                rounded = round(val)
+                rounded = int(round(val))
                 peaks[label] = rounded
                 pc_rows.append({"Úsek": label, "Max W": rounded})
         if pc_rows:
@@ -294,20 +308,20 @@ if st.button("Vyhodnotit jízdu přes Gemini", type="primary"):
     if not wellness.empty:
         wl = wellness.iloc[-1]
         w_latest = {
-            "CTL": None if pd.isna(wl.get("ctl")) else round(float(wl.get("ctl")), 1),
-            "ATL": None if pd.isna(wl.get("atl")) else round(float(wl.get("atl")), 1),
+            "CTL": to_py_number(wl.get("ctl"), 1),
+            "ATL": to_py_number(wl.get("atl"), 1),
         }
 
     act_summary = {
-        "nazev": selected_row.get("name"),
-        "typ": selected_row.get("type"),
-        "vzdalenost_km": round((selected_row.get("distance") or 0) / 1000.0, 1),
-        "cas_min": round((selected_row.get("moving_time") or 0) / 60.0, 1),
-        "tss": selected_row.get("icu_training_load"),
-        "prumer_w": selected_row.get("average_watts"),
-        "np_w": selected_row.get("icu_weighted_avg_watts"),
-        "prumer_tf": selected_row.get("average_heartrate"),
-        "prevyseni_m": selected_row.get("total_elevation_gain"),
+        "nazev": str(selected_row.get("name") or ""),
+        "typ": str(selected_row.get("type") or ""),
+        "vzdalenost_km": to_py_number((to_py_number(selected_row.get("distance")) or 0) / 1000.0, 1),
+        "cas_min": to_py_number((to_py_number(selected_row.get("moving_time")) or 0) / 60.0, 1),
+        "tss": to_py_number(selected_row.get("icu_training_load")),
+        "prumer_w": to_py_number(selected_row.get("average_watts")),
+        "np_w": to_py_number(selected_row.get("icu_weighted_avg_watts")),
+        "prumer_tf": to_py_number(selected_row.get("average_heartrate")),
+        "prevyseni_m": to_py_number(selected_row.get("total_elevation_gain")),
     }
 
     with st.spinner("Gemini analyzuje jízdu..."):
@@ -332,7 +346,7 @@ if review and st.session_state.get("gemini_review_for") == selected_id:
             "Za kolik dní naplánovat",
             min_value=0,
             max_value=14,
-            value=int(review.get("workout_days_ahead", 1)),
+            value=int(to_py_number(review.get("workout_days_ahead")) or 1),
         )
         w_desc = st.text_area(
             "Struktura tréninku (syntaxe Intervals.icu)",
