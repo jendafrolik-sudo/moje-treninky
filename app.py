@@ -29,7 +29,7 @@ if not check_password():
 
 API_KEY = st.secrets["INTERVALS_API_KEY"]
 ATHLETE_ID = st.secrets["INTERVALS_ATHLETE_ID"]
-GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "")
+GEMINI_API_KEY = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
 AUTH = ("API_KEY", API_KEY)
 
 
@@ -100,8 +100,10 @@ def best_rolling_mean(series: pd.Series, seconds: int):
 
 
 def call_gemini_review(activity_summary: dict, peaks: dict, wellness_latest: dict):
-    if not GEMINI_API_KEY:
-        raise ValueError("Chybí GEMINI_API_KEY v Streamlit Secrets.")
+    if not GEMINI_API_KEY or not GEMINI_API_KEY.startswith("AIza"):
+        raise ValueError(
+            "Chybí nebo je chybný GEMINI_API_KEY v Streamlit Secrets (musí začínat na AIza...)."
+        )
 
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -210,7 +212,7 @@ selected_row = activities[activities["id"] == selected_id].iloc[0]
 
 streams = load_activity_streams(selected_id)
 
-# --- MAPA TRASY (Plotly + OpenStreetMap) ---
+# --- MAPA TRASY ---
 latlng = streams.get("latlng")
 valid_pts = []
 if isinstance(latlng, list):
@@ -219,25 +221,9 @@ if isinstance(latlng, list):
             valid_pts.append((float(pt[0]), float(pt[1])))
 
 if len(valid_pts) > 1:
-    lats = [p[0] for p in valid_pts]
-    lons = [p[1] for p in valid_pts]
-    map_df = pd.DataFrame({"lat": lats, "lon": lons})
-
-    fig_map = px.line_map(
-        map_df,
-        lat="lat",
-        lon="lon",
-        zoom=11,
-        height=380,
-        title="Trasa jízdy",
-    )
-    fig_map.update_traces(line=dict(color="#FF4B2B", width=4))
-    fig_map.update_layout(
-        map_style="open-street-map",
-        margin=dict(l=0, r=0, t=35, b=0),
-        map_center=dict(lat=float(np.mean(lats)), lon=float(np.mean(lons))),
-    )
-    st.plotly_chart(fig_map, use_container_width=True)
+    map_df = pd.DataFrame(valid_pts, columns=["lat", "lon"])
+    st.caption(f"Trasa jízdy ({len(valid_pts)} GPS bodů)")
+    st.map(map_df, size=3, use_container_width=True)
 else:
     st.caption("Tato aktivita neobsahuje GPS data (např. trenažer / ROUVY).")
 
