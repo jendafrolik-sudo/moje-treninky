@@ -149,14 +149,23 @@ if activities.empty:
     st.info("Žádné aktivity v zvoleném období.")
     st.stop()
 
-rides = activities[activities["type"].isin(["Ride", "VirtualRide"])].copy()
-rides_with_power = rides[rides["average_watts"].fillna(0) > 0] if not rides.empty else pd.DataFrame()
+rides = (
+    activities[activities["type"].isin(["Ride", "VirtualRide"])].copy()
+    if "type" in activities.columns
+    else pd.DataFrame()
+)
+
+if not rides.empty and "average_watts" in rides.columns:
+    rides_with_power = rides[pd.to_numeric(rides["average_watts"], errors="coerce").fillna(0) > 0]
+else:
+    rides_with_power = pd.DataFrame()
+
 summary_act = rides_with_power.iloc[0] if not rides_with_power.empty else activities.iloc[0]
 
 c1, c2, c3 = st.columns(3)
-c1.metric("Poslední TSS", f"{summary_act.get('icu_training_load') or 0:.0f}")
-c2.metric("Průměr W", f"{summary_act.get('average_watts') or 0:.0f} W")
-c3.metric("Průměr TF", f"{summary_act.get('average_heartrate') or 0:.0f} bpm")
+c1.metric("Poslední TSS", f"{pd.to_numeric(summary_act.get('icu_training_load'), errors='coerce') or 0:.0f}")
+c2.metric("Průměr W", f"{pd.to_numeric(summary_act.get('average_watts'), errors='coerce') or 0:.0f} W")
+c3.metric("Průměr TF", f"{pd.to_numeric(summary_act.get('average_heartrate'), errors='coerce') or 0:.0f} bpm")
 
 if not wellness.empty:
     pmc_cols = [c for c in ["ctl", "atl"] if c in wellness.columns]
@@ -164,7 +173,7 @@ if not wellness.empty:
         fig_pmc = px.line(wellness, x="date", y=pmc_cols, title="Forma (CTL) a únava (ATL)")
         st.plotly_chart(fig_pmc, use_container_width=True)
 
-if not rides.empty:
+if not rides.empty and "icu_training_load" in rides.columns:
     fig_tss = px.bar(
         rides.sort_values("date"),
         x="date",
@@ -320,7 +329,10 @@ if review and st.session_state.get("gemini_review_for") == selected_id:
     with st.expander("Upravit trénink před odesláním do Intervals.icu", expanded=False):
         w_name = st.text_input("Název tréninku", value=review.get("workout_name", "Trénink"))
         w_days = st.number_input(
-            "Za kolik dní naplánovat", min_value=0, max_value=14, value=int(review.get("workout_days_ahead", 1))
+            "Za kolik dní naplánovat",
+            min_value=0,
+            max_value=14,
+            value=int(review.get("workout_days_ahead", 1)),
         )
         w_desc = st.text_area(
             "Struktura tréninku (syntaxe Intervals.icu)",
