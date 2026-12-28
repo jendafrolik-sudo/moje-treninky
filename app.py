@@ -1,10 +1,11 @@
+import json
+import re
 import requests
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-import pydeck as pdk
 import streamlit as st
 
 st.set_page_config(page_title="Můj trénink", layout="centered")
@@ -28,6 +29,7 @@ if not check_password():
 
 API_KEY = st.secrets["INTERVALS_API_KEY"]
 ATHLETE_ID = st.secrets["INTERVALS_ATHLETE_ID"]
+GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "")
 AUTH = ("API_KEY", API_KEY)
 
 
@@ -83,6 +85,60 @@ def best_rolling_mean(series: pd.Series, seconds: int):
     return None if pd.isna(val) else float(val)
 
 
+def call_gemini_review(activity_summary: dict, peaks: dict, wellness_latest: dict):
+    if not GEMINI_API_KEY:
+        raise ValueError("Chybí GEMINI_API_KEY v Streamlit Secrets.")
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    )
+    prompt = f"""Jsi zkušený cyklistický trenér. Zhodnoť následující jízdu v češtině (stručně, věcně, bez zbytečné omáčky) a navrhni jeden konkrétní další trénink.
+
+Data jízdy:
+{json.dumps(activity_summary, ensure_ascii=False)}
+
+Nejlepší průměrné výkony (W):
+{json.dumps(peaks, ensure_ascii=False)}
+
+Aktuální forma (wellness):
+{json.dumps(wellness_latest, ensure_ascii=False)}
+
+Odpověz PŘESNĚ jako validní JSON objekt bez markdownu v tomto tvaru:
+{{
+  "hodnoceni": "Krátké zhodnocení jízdy (3-5 vět): intenzita, zatížení, jak to sedí do aktuální formy CTL/ATL.",
+  "workout_name": "Krátký název dalšího tréninku (např. Z2 Vytrvalost 90m)",
+  "workout_days_ahead": 1,
+  "workout_description": "Popis tréninku v jednoduché syntaxi Intervals.icu (např. Warmup\\n- 15m 55%\\n\\nMain set\\n- 60m 68%\\n\\nCooldown\\n- 15m 50%)",
+  "workout_note": "Krátké zdůvodnění, proč právě tento trénink."
+}}"""
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.4},
+    }
+    r = requests.post(url, json=payload, timeout=40)
+    r.raise_for_status()
+    text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text).strip()
+    return json.loads(text)
+
+
+def create_intervals_workout(name: str, days_ahead: int, description: str):
+    url = f"https://intervals.icu/api/v1/athlete/{ATHLETE_ID}/events"
+    target_date = (pd.Timestamp.now() + pd.Timedelta(days=int(days_ahead))).strftime("%Y-%m-%d")
+    payload = {
+        "category": "WORKOUT",
+        "start_date_local": f"{target_date}T00:00:00",
+        "type": "Ride",
+        "name": name,
+        "description": description,
+    }
+    r = requests.post(url, auth=AUTH, json=payload, timeout=20)
+    r.raise_for_status()
+    return r.json(), target_date
+
+
 st.title("Tréninkový přehled")
 days = st.slider("Období (dní)", 14, 180, 60)
 
@@ -93,11 +149,14 @@ if activities.empty:
     st.info("Žádné aktivity v zvoleném období.")
     st.stop()
 
-last = activities.iloc[0]
+rides = activities[activities["type"].isin(["Ride", "VirtualRide"])].copy()
+rides_with_power = rides[rides["average_watts"].fillna(0) > 0] if not rides.empty else pd.DataFrame()
+summary_act = rides_with_power.iloc[0] if not rides_with_power.empty else activities.iloc[0]
+
 c1, c2, c3 = st.columns(3)
-c1.metric("Poslední TSS", f"{last.get('icu_training_load') or 0:.0f}")
-c2.metric("Průměr W", f"{last.get('average_watts') or 0:.0f} W")
-c3.metric("Průměr TF", f"{last.get('average_heartrate') or 0:.0f} bpm")
+c1.metric("Poslední TSS", f"{summary_act.get('icu_training_load') or 0:.0f}")
+c2.metric("Průměr W", f"{summary_act.get('average_watts') or 0:.0f} W")
+c3.metric("Průměr TF", f"{summary_act.get('average_heartrate') or 0:.0f} bpm")
 
 if not wellness.empty:
     pmc_cols = [c for c in ["ctl", "atl"] if c in wellness.columns]
@@ -105,7 +164,6 @@ if not wellness.empty:
         fig_pmc = px.line(wellness, x="date", y=pmc_cols, title="Forma (CTL) a únava (ATL)")
         st.plotly_chart(fig_pmc, use_container_width=True)
 
-rides = activities[activities["type"].isin(["Ride", "VirtualRide"])].copy()
 if not rides.empty:
     fig_tss = px.bar(
         rides.sort_values("date"),
@@ -125,29 +183,43 @@ options = {
 }
 selected_label = st.selectbox("Vyber aktivitu", list(options.keys()))
 selected_id = options[selected_label]
+selected_row = activities[activities["id"] == selected_id].iloc[0]
 
 streams = load_activity_streams(selected_id)
 
+# --- MAPA TRASY (Plotly + OpenStreetMap) ---
 latlng = streams.get("latlng")
-if latlng and len(latlng) > 1:
-    coords = [[pt[1], pt[0]] for pt in latlng if isinstance(pt, (list, tuple)) and len(pt) >= 2]
-    if len(coords) > 1:
-        path_df = pd.DataFrame({"path": [coords]})
-        mid_lat = np.mean([c[1] for c in coords])
-        mid_lon = np.mean([c[0] for c in coords])
+valid_pts = []
+if isinstance(latlng, list):
+    for pt in latlng:
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2 and pt[0] is not None and pt[1] is not None:
+            valid_pts.append((float(pt[0]), float(pt[1])))
 
-        layer = pdk.Layer(
-            "PathLayer",
-            data=path_df,
-            get_path="path",
-            get_color=[255, 80, 0, 230],
-            width_min_pixels=4,
-        )
-        view_state = pdk.ViewState(latitude=mid_lat, longitude=mid_lon, zoom=11)
-        st.pydeck_chart(pdk.Deck(layers=[layer], initial_view_state=view_state))
+if len(valid_pts) > 1:
+    lats = [p[0] for p in valid_pts]
+    lons = [p[1] for p in valid_pts]
+    map_df = pd.DataFrame({"lat": lats, "lon": lons})
+
+    fig_map = px.line_map(
+        map_df,
+        lat="lat",
+        lon="lon",
+        zoom=11,
+        height=380,
+        title="Trasa jízdy",
+    )
+    fig_map.update_traces(line=dict(color="#FF4B2B", width=4))
+    fig_map.update_layout(
+        map_style="open-street-map",
+        margin=dict(l=0, r=0, t=35, b=0),
+        map_center=dict(lat=float(np.mean(lats)), lon=float(np.mean(lons))),
+    )
+    st.plotly_chart(fig_map, use_container_width=True)
 else:
     st.caption("Tato aktivita neobsahuje GPS data (např. trenažer / ROUVY).")
 
+# --- GRAFY A NEJLEPŠÍ VÝKONY ---
+peaks = {}
 time_s = streams.get("time")
 if time_s:
     dist_km = np.array(streams.get("distance") or np.arange(len(time_s)), dtype=float) / 1000.0
@@ -167,25 +239,98 @@ if time_s:
     )
 
     watts_smooth = watts.rolling(10, min_periods=1).mean()
-    fig.add_trace(go.Scatter(x=x_axis, y=watts_smooth, name="Výkon 10s (W)", line=dict(width=1.8)), row=1, col=1)
-    fig.add_trace(go.Scatter(x=x_axis, y=hr, name="Tep (bpm)", line=dict(width=1.5)), row=1, col=1)
+    fig.add_trace(
+        go.Scatter(x=x_axis, y=watts_smooth, name="Výkon 10s (W)", line=dict(width=1.8)),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=x_axis, y=hr, name="Tep (bpm)", line=dict(width=1.5)),
+        row=1,
+        col=1,
+    )
     fig.add_trace(
         go.Scatter(x=x_axis, y=alt, name="Výška (m)", fill="tozeroy", line=dict(width=1.2)),
         row=2,
         col=1,
     )
 
-    fig.update_layout(height=460, margin=dict(l=10, r=10, t=25, b=10), legend=dict(orientation="h"))
+    fig.update_layout(
+        height=490,
+        margin=dict(l=10, r=10, t=25, b=60),
+        legend=dict(orientation="h", y=-0.22, x=0.0),
+    )
     fig.update_xaxes(title_text=x_label, row=2, col=1)
     st.plotly_chart(fig, use_container_width=True)
 
     if watts.notna().sum() > 10:
-        intervals = {"5s": 5, "1m": 60, "5m": 300, "20m": 1200}
+        intervals = {"5s": 5, "1m": 60, "3m": 180, "5m": 300, "20m": 1200}
         pc_rows = []
         for label, sec in intervals.items():
             val = best_rolling_mean(watts.ffill().fillna(0), sec)
             if val is not None:
-                pc_rows.append({"Úsek": label, "Max W": round(val)})
+                rounded = round(val)
+                peaks[label] = rounded
+                pc_rows.append({"Úsek": label, "Max W": rounded})
         if pc_rows:
             st.caption("Nejlepší průměrné výkony v této jízdě")
             st.dataframe(pd.DataFrame(pc_rows), hide_index=True, use_container_width=True)
+
+# --- HODNOCENÍ AI GEMINI + PLÁNOVÁNÍ TRÉNINKU ---
+st.divider()
+st.subheader("Hodnocení AI Gemini a plánování tréninku")
+
+if st.button("Vyhodnotit jízdu přes Gemini", type="primary"):
+    w_latest = {}
+    if not wellness.empty:
+        wl = wellness.iloc[-1]
+        w_latest = {
+            "CTL": None if pd.isna(wl.get("ctl")) else round(float(wl.get("ctl")), 1),
+            "ATL": None if pd.isna(wl.get("atl")) else round(float(wl.get("atl")), 1),
+        }
+
+    act_summary = {
+        "nazev": selected_row.get("name"),
+        "typ": selected_row.get("type"),
+        "vzdalenost_km": round((selected_row.get("distance") or 0) / 1000.0, 1),
+        "cas_min": round((selected_row.get("moving_time") or 0) / 60.0, 1),
+        "tss": selected_row.get("icu_training_load"),
+        "prumer_w": selected_row.get("average_watts"),
+        "np_w": selected_row.get("icu_weighted_avg_watts"),
+        "prumer_tf": selected_row.get("average_heartrate"),
+        "prevyseni_m": selected_row.get("total_elevation_gain"),
+    }
+
+    with st.spinner("Gemini analyzuje jízdu..."):
+        try:
+            review = call_gemini_review(act_summary, peaks, w_latest)
+            st.session_state["gemini_review"] = review
+            st.session_state["gemini_review_for"] = selected_id
+        except Exception as e:
+            st.error(f"Chyba při volání Gemini: {e}")
+
+review = st.session_state.get("gemini_review")
+if review and st.session_state.get("gemini_review_for") == selected_id:
+    st.markdown(f"**Hodnocení:** {review.get('hodnoceni', '')}")
+    st.info(
+        f"**Doporučený trénink:** {review.get('workout_name', '')}\n\n"
+        f"{review.get('workout_note', '')}"
+    )
+
+    with st.expander("Upravit trénink před odesláním do Intervals.icu", expanded=False):
+        w_name = st.text_input("Název tréninku", value=review.get("workout_name", "Trénink"))
+        w_days = st.number_input(
+            "Za kolik dní naplánovat", min_value=0, max_value=14, value=int(review.get("workout_days_ahead", 1))
+        )
+        w_desc = st.text_area(
+            "Struktura tréninku (syntaxe Intervals.icu)",
+            value=review.get("workout_description", ""),
+            height=140,
+        )
+
+    if st.button("Naplánovat trénink do Intervals.icu"):
+        try:
+            _, scheduled_date = create_intervals_workout(w_name, w_days, w_desc)
+            st.success(f"Trénink **{w_name}** byl přidán do Intervals.icu na datum **{scheduled_date}**.")
+        except Exception as e:
+            st.error(f"Nepodařilo se zapsat trénink do Intervals.icu: {e}")
